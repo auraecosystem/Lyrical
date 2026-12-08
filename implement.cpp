@@ -1,4 +1,3 @@
-
 #include <navmap_core/NavMap.hpp>
 #include <Eigen/Core>
 
