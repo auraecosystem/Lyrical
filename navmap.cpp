@@ -25,3 +25,9 @@ nm.add_navcel_to_surface(surf_idx, c1);
 
 // Build normals, adjacency, BVH, etc.
 nm.rebuild_geometry_accels();
+// Add a layer of type float called "cost"
+auto cost = nm.add_layer<float>("cost", "Traversal cost", "" , 0.0f);
+
+// Assign values to each triangle
+nm.layer_set<float>("cost", c0, 1.0f);
+nm.layer_set<float>("cost", c1, 5.0f);
