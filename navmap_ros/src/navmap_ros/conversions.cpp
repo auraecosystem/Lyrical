@@ -34,8 +34,10 @@
 #include "sensor_msgs/msg/point_cloud2.hpp"
 #include "navmap_ros_interfaces/msg/nav_map.hpp"
 #include "navmap_ros_interfaces/msg/nav_map_layer.hpp"
+#include "navmap_ros_interfaces/msg/nav_map_link.hpp"
 #include "nav_msgs/msg/occupancy_grid.hpp"
 
+#include "Eigen/Eigenvalues"
 #include "pcl_conversions/pcl_conversions.h"
 #include "pcl/common/point_tests.h"
 
@@ -70,6 +72,114 @@ static inline navmap::NavCelId tri_index_for_cell(uint32_t i, uint32_t j, uint32
 }
 
 // ----------------- NavMap <-> ROS message -----------------
+
+namespace
+{
+
+// Layer data and metadata -> message.
+void fill_layer_msg(
+  const navmap::NavMap & nm, const std::string & name, const navmap::LayerViewBase & base,
+  NavMapLayer & lmsg)
+{
+  lmsg.name = name;
+  lmsg.type = static_cast<uint8_t>(base.type());
+  lmsg.geometry_id = nm.geometry_id();
+  switch (base.type()) {
+    case navmap::LayerType::U8:
+      lmsg.data_u8 = static_cast<const navmap::LayerView<uint8_t> &>(base).data();
+      break;
+    case navmap::LayerType::F32:
+      lmsg.data_f32 = static_cast<const navmap::LayerView<float> &>(base).data();
+      break;
+    case navmap::LayerType::F64:
+      lmsg.data_f64 = static_cast<const navmap::LayerView<double> &>(base).data();
+      break;
+    case navmap::LayerType::I16:
+      lmsg.data_i16 = static_cast<const navmap::LayerView<int16_t> &>(base).data();
+      break;
+    default:
+      throw std::runtime_error("to_msg(NavMapLayer): unsupported layer type");
+  }
+  if (const auto meta = nm.get_layer_meta(name)) {
+    lmsg.description = meta->description;
+    lmsg.unit = meta->unit;
+    lmsg.has_unknown = meta->unknown.has_value();
+    lmsg.unknown_value = meta->unknown.value_or(0.0);
+  }
+}
+
+template<typename V>
+void set_layer(navmap::NavMap & nm, const NavMapLayer & msg, const V & data)
+{
+  using T = typename V::value_type;
+  auto dst = nm.add_layer<T>(msg.name, msg.description, msg.unit, T{});
+  dst->data().assign(data.begin(), data.end());
+  dst->mark_all_changed();
+}
+
+template<typename T, typename V>
+void patch_layer(navmap::NavMap & nm, const NavMapLayer & msg, const V & data)
+{
+  auto view = std::dynamic_pointer_cast<navmap::LayerView<T>>(nm.layers.get(msg.name));
+  if (!view) {
+    throw std::runtime_error(
+            "from_msg(NavMapLayer): sparse update of '" + msg.name +
+          "', which is missing or of another type");
+  }
+  if (data.size() != msg.indices.size()) {
+    throw std::runtime_error("from_msg(NavMapLayer): sparse update sizes differ");
+  }
+  auto & d = view->data();
+  for (std::size_t k = 0; k < msg.indices.size(); ++k) {
+    const auto c = msg.indices[k];
+    if (c < d.size()) {
+      d[c] = data[k];
+      view->mark_changed(c);
+    }
+  }
+}
+
+// Message -> layer data and metadata (the layer is created or retyped as needed). A message
+// naming another geometry, or a malformed sparse update, throws.
+void apply_layer_msg(const NavMapLayer & msg, navmap::NavMap & nm)
+{
+  if (msg.geometry_id != 0 && nm.geometry_id() != msg.geometry_id && !nm.navcels.empty()) {
+    throw std::runtime_error(
+            "from_msg(NavMapLayer): layer '" + msg.name + "' belongs to another geometry");
+  }
+  if (!msg.indices.empty()) {
+    switch (msg.type) {
+      case NavMapLayer::U8: patch_layer<uint8_t>(nm, msg, msg.data_u8); break;
+      case NavMapLayer::F32: patch_layer<float>(nm, msg, msg.data_f32); break;
+      case NavMapLayer::F64: patch_layer<double>(nm, msg, msg.data_f64); break;
+      case NavMapLayer::I16: patch_layer<int16_t>(nm, msg, msg.data_i16); break;
+      default:
+        throw std::runtime_error("from_msg(NavMapLayer): unsupported type value " +
+          std::to_string(msg.type));
+    }
+    return;
+  }
+  if (auto existing = nm.layers.get(msg.name);
+    existing && static_cast<uint8_t>(existing->type()) != msg.type)
+  {
+    nm.layers.remove(msg.name);
+  }
+  switch (msg.type) {
+    case NavMapLayer::U8: set_layer(nm, msg, msg.data_u8); break;
+    case NavMapLayer::F32: set_layer(nm, msg, msg.data_f32); break;
+    case NavMapLayer::F64: set_layer(nm, msg, msg.data_f64); break;
+    case NavMapLayer::I16: set_layer(nm, msg, msg.data_i16); break;
+    default:
+      throw std::runtime_error("from_msg(NavMapLayer): unsupported type value " +
+        std::to_string(msg.type));
+  }
+  auto & meta = nm.layer_meta[msg.name];
+  meta.description = msg.description;
+  meta.unit = msg.unit;
+  if (msg.has_unknown) {meta.unknown = msg.unknown_value;} else {meta.unknown.reset();}
+}
+
+}  // namespace
 
 NavMap to_msg(const navmap::NavMap & nm, const std_msgs::msg::Header & header)
 {
@@ -117,24 +227,22 @@ NavMap to_msg(const navmap::NavMap & nm, const std_msgs::msg::Header & header)
     if (!base) {continue;}
 
     NavMapLayer lmsg;
-    lmsg.name = lname;
-    lmsg.type = static_cast<uint8_t>(base->type());
-
-    switch (base->type()) {
-      case navmap::LayerType::U8: {
-          auto v = std::dynamic_pointer_cast<navmap::LayerView<uint8_t>>(base);
-          lmsg.data_u8 = v->data();
-        } break;
-      case navmap::LayerType::F32: {
-          auto v = std::dynamic_pointer_cast<navmap::LayerView<float>>(base);
-          lmsg.data_f32 = v->data();
-        } break;
-      case navmap::LayerType::F64: {
-          auto v = std::dynamic_pointer_cast<navmap::LayerView<double>>(base);
-          lmsg.data_f64 = v->data();
-        } break;
-    }
+    fill_layer_msg(nm, lname, *base, lmsg);
     out.layers.push_back(std::move(lmsg));
+  }
+
+  out.geometry_id = nm.geometry_id();
+
+  // links between non-adjacent NavCels
+  out.links.reserve(nm.links().size());
+  for (const auto & l : nm.links()) {
+    navmap_ros_interfaces::msg::NavMapLink lm;
+    lm.from_navcel = l.from;
+    lm.to_navcel = l.to;
+    lm.type = static_cast<uint8_t>(l.type);
+    lm.length = l.length;
+    lm.bidirectional = l.bidirectional;
+    out.links.push_back(lm);
   }
 
   return out;
@@ -143,6 +251,231 @@ NavMap to_msg(const navmap::NavMap & nm, const std_msgs::msg::Header & header)
 NavMap to_msg(const navmap::NavMap & nm)
 {
   return to_msg(nm, std_msgs::msg::Header());
+}
+
+navmap_ros_interfaces::msg::NavMapPatch to_patch_msg(
+  const navmap::NavMap & nm, std::uint64_t base_geometry_id, std::uint32_t first_vertex,
+  const std::vector<std::uint32_t> & navcels, const std::vector<std::size_t> & surfaces,
+  const std_msgs::msg::Header & header)
+{
+  navmap_ros_interfaces::msg::NavMapPatch p;
+  p.header = header;
+  p.base_geometry_id = base_geometry_id;
+  p.geometry_id = nm.geometry_id();
+
+  const std::size_t nv = nm.positions.x.size();
+  p.first_vertex = std::min<std::uint32_t>(first_vertex, static_cast<std::uint32_t>(nv));
+  p.positions_x.assign(nm.positions.x.begin() + p.first_vertex, nm.positions.x.end());
+  p.positions_y.assign(nm.positions.y.begin() + p.first_vertex, nm.positions.y.end());
+  p.positions_z.assign(nm.positions.z.begin() + p.first_vertex, nm.positions.z.end());
+  if (nm.colors.has_value()) {
+    p.colors_r.assign(nm.colors->r.begin() + p.first_vertex, nm.colors->r.end());
+    p.colors_g.assign(nm.colors->g.begin() + p.first_vertex, nm.colors->g.end());
+    p.colors_b.assign(nm.colors->b.begin() + p.first_vertex, nm.colors->b.end());
+    p.colors_a.assign(nm.colors->a.begin() + p.first_vertex, nm.colors->a.end());
+  }
+
+  p.navcels_size = static_cast<std::uint32_t>(nm.navcels.size());
+  p.navcel_indices.reserve(navcels.size());
+  p.navcels_v0.reserve(navcels.size());
+  p.navcels_v1.reserve(navcels.size());
+  p.navcels_v2.reserve(navcels.size());
+  for (const auto c : navcels) {
+    if (c >= nm.navcels.size()) {continue;}
+    p.navcel_indices.push_back(c);
+    p.navcels_v0.push_back(nm.navcels[c].v[0]);
+    p.navcels_v1.push_back(nm.navcels[c].v[1]);
+    p.navcels_v2.push_back(nm.navcels[c].v[2]);
+  }
+
+  for (const auto & name : nm.layers.list()) {
+    auto base = nm.layers.get(name);
+    if (!base) {continue;}
+    NavMapLayer l;
+    l.name = name;
+    l.type = static_cast<uint8_t>(base->type());
+    l.geometry_id = p.geometry_id;
+    if (const auto meta = nm.get_layer_meta(name)) {
+      l.description = meta->description;
+      l.unit = meta->unit;
+      l.has_unknown = meta->unknown.has_value();
+      l.unknown_value = meta->unknown.value_or(0.0);
+    }
+    l.indices = p.navcel_indices;
+    auto gather = [&](const auto & data, auto & out) {
+        out.reserve(p.navcel_indices.size());
+        for (const auto c : p.navcel_indices) {
+          using T = typename std::decay_t<decltype(out)>::value_type;
+          out.push_back(c < data.size() ? data[c] : T{});
+        }
+      };
+    switch (base->type()) {
+      case navmap::LayerType::U8:
+        gather(static_cast<const navmap::LayerView<uint8_t> &>(*base).data(), l.data_u8);
+        break;
+      case navmap::LayerType::F32:
+        gather(static_cast<const navmap::LayerView<float> &>(*base).data(), l.data_f32);
+        break;
+      case navmap::LayerType::F64:
+        gather(static_cast<const navmap::LayerView<double> &>(*base).data(), l.data_f64);
+        break;
+      case navmap::LayerType::I16:
+        gather(static_cast<const navmap::LayerView<int16_t> &>(*base).data(), l.data_i16);
+        break;
+    }
+    p.layers.push_back(std::move(l));
+  }
+
+  for (const auto i : surfaces) {
+    if (i >= nm.surfaces.size()) {continue;}
+    p.surface_indices.push_back(static_cast<std::uint32_t>(i));
+    NavMapSurface smsg;
+    smsg.frame_id = nm.surfaces[i].frame_id;
+    smsg.navcels.assign(nm.surfaces[i].navcels.begin(), nm.surfaces[i].navcels.end());
+    p.surfaces.push_back(std::move(smsg));
+  }
+
+  p.links.reserve(nm.links().size());
+  for (const auto & l : nm.links()) {
+    navmap_ros_interfaces::msg::NavMapLink lm;
+    lm.from_navcel = l.from;
+    lm.to_navcel = l.to;
+    lm.type = static_cast<uint8_t>(l.type);
+    lm.length = l.length;
+    lm.bidirectional = l.bidirectional;
+    p.links.push_back(lm);
+  }
+  return p;
+}
+
+bool apply_patch(const navmap_ros_interfaces::msg::NavMapPatch & p, NavMap & msg)
+{
+  // Checks first: msg is left untouched if the patch does not fit it
+  if (msg.geometry_id != p.base_geometry_id) {return false;}
+  if (p.first_vertex > msg.positions_x.size()) {return false;}
+  const std::size_t nv = p.first_vertex + p.positions_x.size();
+  if (p.positions_y.size() != p.positions_x.size() ||
+    p.positions_z.size() != p.positions_x.size())
+  {
+    return false;
+  }
+  const std::size_t k = p.navcel_indices.size();
+  if (p.navcels_v0.size() != k || p.navcels_v1.size() != k || p.navcels_v2.size() != k) {
+    return false;
+  }
+  for (std::size_t i = 0; i < k; ++i) {
+    if (p.navcel_indices[i] >= p.navcels_size || p.navcels_v0[i] >= nv ||
+      p.navcels_v1[i] >= nv || p.navcels_v2[i] >= nv)
+    {
+      return false;
+    }
+  }
+  for (const auto & l : p.layers) {
+    if (l.indices.size() != k) {return false;}
+    const std::size_t n = l.type == NavMapLayer::U8 ? l.data_u8.size() :
+      l.type == NavMapLayer::F32 ? l.data_f32.size() :
+      l.type == NavMapLayer::F64 ? l.data_f64.size() :
+      l.type == NavMapLayer::I16 ? l.data_i16.size() : k + 1;
+    if (n != k) {return false;}
+    for (const auto & ml : msg.layers) {
+      if (ml.name == l.name && ml.type != l.type) {return false;}
+    }
+  }
+  if (p.surfaces.size() != p.surface_indices.size()) {return false;}
+
+  // Vertices: those up to first_vertex are kept, the rest are the patch's
+  auto set_tail = [&](auto & dst, const auto & src) {
+      dst.resize(p.first_vertex);
+      dst.insert(dst.end(), src.begin(), src.end());
+    };
+  set_tail(msg.positions_x, p.positions_x);
+  set_tail(msg.positions_y, p.positions_y);
+  set_tail(msg.positions_z, p.positions_z);
+  if (msg.has_vertex_rgba) {
+    const bool colours = p.colors_r.size() == p.positions_x.size() &&
+      p.colors_g.size() == p.positions_x.size() && p.colors_b.size() == p.positions_x.size();
+    if (colours) {
+      set_tail(msg.colors_r, p.colors_r);
+      set_tail(msg.colors_g, p.colors_g);
+      set_tail(msg.colors_b, p.colors_b);
+      if (p.colors_a.size() == p.positions_x.size()) {
+        set_tail(msg.colors_a, p.colors_a);
+      } else {
+        msg.colors_a.resize(nv, 255);
+      }
+    } else {
+      msg.colors_r.resize(nv, 0);
+      msg.colors_g.resize(nv, 0);
+      msg.colors_b.resize(nv, 0);
+      msg.colors_a.resize(nv, 255);
+    }
+  }
+
+  // NavCels: the new size (new ones degenerate until written), then the rewritten ones
+  msg.navcels_v0.resize(p.navcels_size, 0);
+  msg.navcels_v1.resize(p.navcels_size, 0);
+  msg.navcels_v2.resize(p.navcels_size, 0);
+  for (std::size_t i = 0; i < k; ++i) {
+    const auto c = p.navcel_indices[i];
+    msg.navcels_v0[c] = p.navcels_v0[i];
+    msg.navcels_v1[c] = p.navcels_v1[i];
+    msg.navcels_v2[c] = p.navcels_v2[i];
+  }
+
+  // Layers: every one at the new size; the patch's values on its NavCels
+  auto resize_layer = [&](NavMapLayer & l) {
+      switch (l.type) {
+        case NavMapLayer::U8: l.data_u8.resize(p.navcels_size, 0); break;
+        case NavMapLayer::F32: l.data_f32.resize(p.navcels_size, 0.0f); break;
+        case NavMapLayer::F64: l.data_f64.resize(p.navcels_size, 0.0); break;
+        case NavMapLayer::I16: l.data_i16.resize(p.navcels_size, 0); break;
+        default: break;
+      }
+      l.geometry_id = p.geometry_id;
+    };
+  for (auto & l : msg.layers) {
+    resize_layer(l);
+  }
+  for (const auto & pl : p.layers) {
+    NavMapLayer * dst = nullptr;
+    for (auto & ml : msg.layers) {
+      if (ml.name == pl.name) {dst = &ml;}
+    }
+    if (!dst) {
+      NavMapLayer nl;
+      nl.name = pl.name;
+      nl.type = pl.type;
+      nl.description = pl.description;
+      nl.unit = pl.unit;
+      nl.has_unknown = pl.has_unknown;
+      nl.unknown_value = pl.unknown_value;
+      msg.layers.push_back(nl);
+      dst = &msg.layers.back();
+      resize_layer(*dst);
+    }
+    auto scatter = [&](auto & d, const auto & src) {
+        for (std::size_t i = 0; i < k; ++i) {
+          d[pl.indices[i]] = src[i];
+        }
+      };
+    switch (pl.type) {
+      case NavMapLayer::U8: scatter(dst->data_u8, pl.data_u8); break;
+      case NavMapLayer::F32: scatter(dst->data_f32, pl.data_f32); break;
+      case NavMapLayer::F64: scatter(dst->data_f64, pl.data_f64); break;
+      case NavMapLayer::I16: scatter(dst->data_i16, pl.data_i16); break;
+      default: break;
+    }
+  }
+
+  for (std::size_t i = 0; i < p.surface_indices.size(); ++i) {
+    const auto s = p.surface_indices[i];
+    if (s >= msg.surfaces.size()) {msg.surfaces.resize(s + 1);}
+    msg.surfaces[s] = p.surfaces[i];
+  }
+  msg.links = p.links;
+  msg.header = p.header;
+  msg.geometry_id = p.geometry_id;
+  return true;
 }
 
 navmap::NavMap from_msg(const NavMap & msg, std_msgs::msg::Header & header)
@@ -194,20 +527,14 @@ navmap::NavMap from_msg(const NavMap & msg, std_msgs::msg::Header & header)
 
   // layers
   for (const auto & l : msg.layers) {
-    switch (l.type) {
-      case 0: {
-          auto v = nm.layers.add_or_get<uint8_t>(l.name, ntris, navmap::LayerType::U8);
-          v->data() = l.data_u8;
-        } break;
-      case 1: {
-          auto v = nm.layers.add_or_get<float>(l.name, ntris, navmap::LayerType::F32);
-          v->data() = l.data_f32;
-        } break;
-      case 2: {
-          auto v = nm.layers.add_or_get<double>(l.name, ntris, navmap::LayerType::F64);
-          v->data() = l.data_f64;
-        } break;
-    }
+    apply_layer_msg(l, nm);
+  }
+
+  // links (out-of-range ones are dropped)
+  for (const auto & l : msg.links) {
+    nm.add_link(
+      l.from_navcel, l.to_navcel, static_cast<navmap::LinkType>(l.type), l.length,
+      l.bidirectional);
   }
 
   nm.rebuild_geometry_accels();
@@ -233,30 +560,7 @@ navmap_ros_interfaces::msg::NavMapLayer to_msg(
   if (!base) {
     throw std::runtime_error("to_msg(NavMapLayer): layer '" + layer_name + "' not found");
   }
-
-  switch (base->type()) {
-    case navmap::LayerType::U8: {
-        msg.type = navmap_ros_interfaces::msg::NavMapLayer::U8;
-        auto v = std::dynamic_pointer_cast<navmap::LayerView<uint8_t>>(base);
-        msg.data_u8 = v->data();
-        break;
-      }
-    case navmap::LayerType::F32: {
-        msg.type = navmap_ros_interfaces::msg::NavMapLayer::F32;
-        auto v = std::dynamic_pointer_cast<navmap::LayerView<float>>(base);
-        msg.data_f32 = v->data();
-        break;
-      }
-    case navmap::LayerType::F64: {
-        msg.type = navmap_ros_interfaces::msg::NavMapLayer::F64;
-        auto v = std::dynamic_pointer_cast<navmap::LayerView<double>>(base);
-        msg.data_f64 = v->data();
-        break;
-      }
-    default:
-      throw std::runtime_error("to_msg(NavMapLayer): unsupported layer type");
-  }
-
+  fill_layer_msg(nm, layer_name, *base, msg);
   return msg;
 }
 
@@ -267,41 +571,62 @@ navmap_ros_interfaces::msg::NavMapLayer to_msg(
   return to_msg(nm, layer_name, std_msgs::msg::Header());
 }
 
+navmap_ros_interfaces::msg::NavMapLayer to_layer_update_msg(
+  const navmap::NavMap & nm, const std::string & layer_name,
+  const std_msgs::msg::Header & header, float max_sparse_fraction)
+{
+  auto base = nm.layers.get(layer_name);
+  if (!base) {
+    throw std::runtime_error("to_layer_update_msg: layer '" + layer_name + "' not found");
+  }
+  const auto & changed = base->changed();
+  if (base->all_changed() || changed.empty() ||
+    static_cast<float>(changed.size()) > max_sparse_fraction * static_cast<float>(base->size()))
+  {
+    return to_msg(nm, layer_name, header);  // full layer
+  }
+  NavMapLayer msg;
+  msg.header = header;
+  msg.name = layer_name;
+  msg.type = static_cast<uint8_t>(base->type());
+  msg.geometry_id = nm.geometry_id();
+  if (const auto meta = nm.get_layer_meta(layer_name)) {
+    msg.description = meta->description;
+    msg.unit = meta->unit;
+    msg.has_unknown = meta->unknown.has_value();
+    msg.unknown_value = meta->unknown.value_or(0.0);
+  }
+  msg.indices.assign(changed.begin(), changed.end());
+  auto gather = [&](const auto & data, auto & out) {
+      out.reserve(changed.size());
+      for (const auto c : changed) {
+        out.push_back(data[c]);
+      }
+    };
+  switch (base->type()) {
+    case navmap::LayerType::U8:
+      gather(static_cast<const navmap::LayerView<uint8_t> &>(*base).data(), msg.data_u8);
+      break;
+    case navmap::LayerType::F32:
+      gather(static_cast<const navmap::LayerView<float> &>(*base).data(), msg.data_f32);
+      break;
+    case navmap::LayerType::F64:
+      gather(static_cast<const navmap::LayerView<double> &>(*base).data(), msg.data_f64);
+      break;
+    case navmap::LayerType::I16:
+      gather(static_cast<const navmap::LayerView<int16_t> &>(*base).data(), msg.data_i16);
+      break;
+  }
+  return msg;
+}
+
 void from_msg(
   const navmap_ros_interfaces::msg::NavMapLayer & msg,
   navmap::NavMap & nm,
   std_msgs::msg::Header & header)
 {
   header = msg.header;
-  switch (msg.type) {
-    case navmap_ros_interfaces::msg::NavMapLayer::U8: {
-        auto dst = nm.add_layer<uint8_t>(msg.name, /*desc*/"", /*unit*/"", uint8_t{});
-        if (dst->data().size() != msg.data_u8.size()) {
-          dst->data().resize(msg.data_u8.size());
-        }
-        std::copy(msg.data_u8.begin(), msg.data_u8.end(), dst->data().begin());
-        break;
-      }
-    case navmap_ros_interfaces::msg::NavMapLayer::F32: {
-        auto dst = nm.add_layer<float>(msg.name, /*desc*/"", /*unit*/"", 0.0f);
-        if (dst->data().size() != msg.data_f32.size()) {
-          dst->data().resize(msg.data_f32.size());
-        }
-        std::copy(msg.data_f32.begin(), msg.data_f32.end(), dst->data().begin());
-        break;
-      }
-    case navmap_ros_interfaces::msg::NavMapLayer::F64: {
-        auto dst = nm.add_layer<double>(msg.name, /*desc*/"", /*unit*/"", 0.0);
-        if (dst->data().size() != msg.data_f64.size()) {
-          dst->data().resize(msg.data_f64.size());
-        }
-        std::copy(msg.data_f64.begin(), msg.data_f64.end(), dst->data().begin());
-        break;
-      }
-    default:
-      throw std::runtime_error("from_msg(NavMapLayer): unsupported type value " +
-        std::to_string(msg.type));
-  }
+  apply_layer_msg(msg, nm);
 }
 
 void from_msg(
@@ -371,8 +696,9 @@ navmap::NavMap from_occupancy_grid(
 
   nm.rebuild_geometry_accels();
 
-  // Per-NavCel occupancy layer (U8)
+  // Per-NavCel occupancy layer (U8); NO_INFORMATION (from -1) is its unknown value
   auto occ = nm.layers.add_or_get<uint8_t>("occupancy", nm.navcels.size(), navmap::LayerType::U8);
+  nm.set_layer_unknown("occupancy", NO_INFORMATION);
   tidx = 0;
   auto cell_id = [W](uint32_t i, uint32_t j) {return j * W + i;};
   for (uint32_t j = 0; j < H; ++j) {
@@ -1447,6 +1773,379 @@ navmap::NavMap from_regular_grid(
 
   out_msg = std::move(msg_tmp);
   return from_msg(out_msg);
+}
+
+// ----------------- Clouds with viewpoints -----------------
+
+namespace
+{
+
+constexpr int64_t kVoxOff = 1 << 20;
+
+inline uint64_t voxel_key(int64_t x, int64_t y, int64_t z)
+{
+  return static_cast<uint64_t>(x + kVoxOff) | (static_cast<uint64_t>(y + kVoxOff) << 21) |
+         (static_cast<uint64_t>(z + kVoxOff) << 42);
+}
+
+// Open-addressing hash of voxel keys (linear probing): far faster than std::unordered_map for
+// the many lookups of ray traversal, and safe to read from several threads.
+class VoxelIndex
+{
+public:
+  static constexpr uint64_t kEmpty = ~0ULL;
+  static constexpr int64_t kNone = -1;
+
+  explicit VoxelIndex(std::size_t expected) {resize(std::max<std::size_t>(16, 2 * expected));}
+
+  // Index of key, inserting value if absent (fresh tells which).
+  uint32_t emplace(uint64_t key, uint32_t value, bool & fresh)
+  {
+    if (2 * (size_ + 1) > keys_.size()) {resize(2 * keys_.size());}
+    for (std::size_t s = slot(key); ; s = (s + 1) & mask_) {
+      if (keys_[s] == key) {fresh = false; return values_[s];}
+      if (keys_[s] == kEmpty) {
+        keys_[s] = key;
+        values_[s] = value;
+        ++size_;
+        fresh = true;
+        return value;
+      }
+    }
+  }
+
+  int64_t find(uint64_t key) const
+  {
+    for (std::size_t s = slot(key); ; s = (s + 1) & mask_) {
+      if (keys_[s] == key) {return values_[s];}
+      if (keys_[s] == kEmpty) {return kNone;}
+    }
+  }
+
+private:
+  std::size_t slot(uint64_t key) const
+  {
+    return static_cast<std::size_t>((key * 0x9E3779B97F4A7C15ULL) >> shift_);
+  }
+
+  void resize(std::size_t want)
+  {
+    std::size_t cap = 16;
+    while (cap < want) {cap <<= 1;}
+    std::vector<uint64_t> old_keys(cap, kEmpty);
+    std::vector<uint32_t> old_values(cap);
+    old_keys.swap(keys_);
+    old_values.swap(values_);
+    mask_ = cap - 1;
+    shift_ = 64;
+    for (std::size_t c = cap; c > 1; c >>= 1) {--shift_;}
+    for (std::size_t s = 0; s < old_keys.size(); ++s) {
+      if (old_keys[s] == kEmpty) {continue;}
+      std::size_t t = slot(old_keys[s]);
+      while (keys_[t] != kEmpty) {t = (t + 1) & mask_;}
+      keys_[t] = old_keys[s];
+      values_[t] = old_values[s];
+    }
+  }
+
+  std::vector<uint64_t> keys_;
+  std::vector<uint32_t> values_;
+  std::size_t mask_ = 0, size_ = 0;
+  int shift_ = 64;
+};
+
+struct CarveVoxel
+{
+  uint32_t hits = 0;
+  uint32_t passes = 0;
+  float z_max = -std::numeric_limits<float>::infinity();
+  bool planar = false;
+  Eigen::Vector3f sum = Eigen::Vector3f::Zero();
+  Eigen::Matrix3f sq = Eigen::Matrix3f::Zero();
+  Eigen::Vector3f normal = Eigen::Vector3f::UnitZ();
+};
+
+// Free-space carving: keep[k] = false for points in voxels that rays went through.
+std::size_t carve(
+  const pcl::PointCloud<pcl::PointWithViewpoint> & pts, const BuildParams & P,
+  std::vector<char> & keep)
+{
+  const float v = P.carve_voxel > 0.0f ? P.carve_voxel : std::max(0.1f, 0.5f * P.resolution);
+  const float inv = 1.0f / v;
+  auto cell = [&](float c) {return static_cast<int64_t>(std::floor(c * inv));};
+  VoxelIndex index(pts.size() / 8 + 1);
+  std::vector<CarveVoxel> vox;
+  std::vector<uint32_t> of(pts.size(), std::numeric_limits<uint32_t>::max());
+  for (std::size_t k = 0; k < pts.size(); ++k) {
+    if (!keep[k]) {continue;}
+    const auto & p = pts[k];
+    bool fresh;
+    const uint32_t id = index.emplace(
+      voxel_key(cell(p.x), cell(p.y), cell(p.z)), static_cast<uint32_t>(vox.size()), fresh);
+    if (fresh) {vox.emplace_back();}
+    auto & c = vox[id];
+    const Eigen::Vector3f q(p.x, p.y, p.z);
+    ++c.hits;
+    c.z_max = std::max(c.z_max, p.z);
+    c.sum += q;
+    c.sq += q * q.transpose();
+    of[k] = id;
+  }
+  for (auto & c : vox) {
+    if (c.hits < 5) {continue;}
+    const Eigen::Vector3f m = c.sum / static_cast<float>(c.hits);
+    const Eigen::Matrix3f C = c.sq / static_cast<float>(c.hits) - m * m.transpose();
+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3f> es(C);
+    const auto & w = es.eigenvalues();
+    c.planar = w.sum() > 0.0f && w[0] < 0.05f * w.sum();
+    c.normal = es.eigenvectors().col(0);
+  }
+
+  // Passes: 3D DDA from the viewpoint, stopping short of the point by more the more the ray
+  // grazes (it runs inside the floor's voxels for v / sin(elevation)). A pass counts when the
+  // ray goes under the top of what the voxel holds (through it, not over a floor) and does not
+  // run along a planar voxel (a wall).
+  const float graze = std::sin(15.0f * static_cast<float>(M_PI) / 180.0f);
+  const auto n_pts = static_cast<int64_t>(pts.size());
+  #pragma omp parallel for schedule(dynamic, 4096)
+  for (int64_t k = 0; k < n_pts; ++k) {
+    if (!keep[k]) {continue;}
+    const auto & p = pts[k];
+    const Eigen::Vector3f o(p.vp_x, p.vp_y, p.vp_z);
+    Eigen::Vector3f d = Eigen::Vector3f(p.x, p.y, p.z) - o;
+    const float len = d.norm();
+    if (!(len > 2.0f * v) || !o.allFinite()) {continue;}
+    d /= len;
+    const float margin = v * (1.0f + 1.0f / std::max(std::fabs(d.z()), graze));
+    const float t_end = std::min(len - margin, P.carve_max_range);
+    int64_t c[3];
+    float t_max[3], t_delta[3];
+    int step[3];
+    for (int a = 0; a < 3; ++a) {
+      c[a] = cell(o[a]);
+      if (d[a] > 0.0f) {
+        step[a] = 1;
+        t_delta[a] = v / d[a];
+        t_max[a] = ((static_cast<float>(c[a]) + 1.0f) * v - o[a]) / d[a];
+      } else if (d[a] < 0.0f) {
+        step[a] = -1;
+        t_delta[a] = -v / d[a];
+        t_max[a] = (static_cast<float>(c[a]) * v - o[a]) / d[a];
+      } else {
+        step[a] = 0;
+        t_delta[a] = t_max[a] = std::numeric_limits<float>::infinity();
+      }
+    }
+    for (float t = 0.0f; t < t_end; ) {
+      const int a = t_max[0] < t_max[1] ? (t_max[0] < t_max[2] ? 0 : 2) :
+        (t_max[1] < t_max[2] ? 1 : 2);
+      const int64_t id = index.find(voxel_key(c[0], c[1], c[2]));
+      if (id != VoxelIndex::kNone) {
+        auto & cv = vox[id];
+        const float z_mid = o.z() + 0.5f * (t + std::min(t_max[a], t_end)) * d.z();
+        if (z_mid < cv.z_max && (!cv.planar || std::fabs(cv.normal.dot(d)) >= graze)) {
+          #pragma omp atomic
+          ++cv.passes;
+        }
+      }
+      t = t_max[a];
+      t_max[a] += t_delta[a];
+      c[a] += step[a];
+    }
+  }
+  std::size_t carved = 0;
+  for (std::size_t k = 0; k < pts.size(); ++k) {
+    if (!keep[k]) {continue;}
+    const auto & cv = vox[of[k]];
+    if (cv.passes >= 2 && static_cast<float>(cv.passes) > P.carve_ratio * cv.hits) {
+      keep[k] = 0;
+      ++carved;
+    }
+  }
+  return carved;
+}
+
+// Faces seen from below, by cell and level as in from_points.
+std::size_t drop_from_below(
+  const pcl::PointCloud<pcl::PointWithViewpoint> & pts, const BuildParams & P,
+  std::vector<char> & keep)
+{
+  const float res = P.resolution;
+  const float step = P.max_dz > 0.0f ? P.max_dz : 0.30f;
+  const float gap = std::max(step, P.min_clearance);
+  const double cos_slope = std::cos(P.max_slope_deg * M_PI / 180.0);
+  float min_x = std::numeric_limits<float>::infinity();
+  float min_y = std::numeric_limits<float>::infinity();
+  for (std::size_t k = 0; k < pts.size(); ++k) {
+    if (keep[k]) {min_x = std::min(min_x, pts[k].x); min_y = std::min(min_y, pts[k].y);}
+  }
+  min_x -= 0.5f * res;
+  min_y -= 0.5f * res;
+  struct Item
+  {
+    uint64_t key;
+    float z;
+    uint32_t idx;
+  };
+  std::vector<Item> items;
+  items.reserve(pts.size());
+  for (std::size_t k = 0; k < pts.size(); ++k) {
+    if (!keep[k]) {continue;}
+    const auto i = static_cast<int32_t>(std::floor((pts[k].x - min_x) / res));
+    const auto j = static_cast<int32_t>(std::floor((pts[k].y - min_y) / res));
+    items.push_back({cell_key(i, j), pts[k].z, static_cast<uint32_t>(k)});
+  }
+  std::sort(
+    items.begin(), items.end(), [](const Item & a, const Item & b) {
+      return a.key != b.key ? a.key < b.key : a.z < b.z;
+    });
+  std::size_t dropped = 0;
+  std::vector<char> side;  // 1 = seen from below
+  std::array<float, 4> below_box;  // XY box of the cell's lower levels: x0, x1, y0, y1
+  auto level = [&](std::size_t b, std::size_t e, bool lowest) {
+      // Only thin levels: a ceiling or a slab (one or two flat faces). A tall one holds a wall,
+      // a slope's face or a table over a floor, and none of them is a floor seen from below.
+      if (items[e - 1].z - items[b].z > 2.0f * step) {return;}
+      Eigen::Vector3d n(0.0, 0.0, 1.0);  // up; few points: a flat level
+      if (e - b >= 3) {
+        // Plane z = a x + b y + c, normal (-a, -b, 1). A wall (on a line in XY) or a face
+        // steeper than the walkable slope (never a floor) has no "below"; a flat line (a scan
+        // ring) is level, and so is a steep fit over two faces (a slab cut at a cell's edge).
+        Eigen::Matrix3d A = Eigen::Matrix3d::Zero();
+        Eigen::Vector3d r = Eigen::Vector3d::Zero();
+        for (std::size_t q = b; q < e; ++q) {
+          const auto & p = pts[items[q].idx];
+          const Eigen::Vector3d u(p.x, p.y, 1.0);
+          A += u * u.transpose();
+          r += u * p.z;
+        }
+        const double cnt = static_cast<double>(e - b);
+        Eigen::Matrix2d C;
+        C << A(0, 0) / cnt - std::pow(A(0, 2) / cnt, 2),
+          A(0, 1) / cnt - A(0, 2) * A(1, 2) / (cnt * cnt),
+          A(0, 1) / cnt - A(0, 2) * A(1, 2) / (cnt * cnt),
+          A(1, 1) / cnt - std::pow(A(1, 2) / cnt, 2);
+        const bool line = Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d>(C).eigenvalues()[0] <
+          0.05 * res * res / 12.0;
+        if (line) {
+          if (items[e - 1].z - items[b].z > 0.5f * step) {return;}
+        } else {
+          const Eigen::Vector3d abc = A.ldlt().solve(r);
+          if (!abc.allFinite()) {return;}
+          n = Eigen::Vector3d(-abc[0], -abc[1], 1.0).normalized();
+          if (n.z() < cos_slope) {
+            std::vector<double> rz;
+            rz.reserve(e - b);
+            for (std::size_t q = b; q < e; ++q) {
+              const auto & p = pts[items[q].idx];
+              rz.push_back(p.z - (abc[0] * p.x + abc[1] * p.y + abc[2]));
+            }
+            std::sort(rz.begin(), rz.end());
+            const double spread = rz[(rz.size() * 9) / 10] - rz[rz.size() / 10];
+            if (spread <= 0.5 * step) {return;}
+            n = Eigen::Vector3d(0.0, 0.0, 1.0);
+          }
+        }
+      }
+      // Rays within 1 degree of the plane are neither: kept. A far ceiling is seen by rays that
+      // climb a little, a far floor by rays that descend.
+      const double graze = std::sin(1.0 * M_PI / 180.0);
+      side.assign(e - b, 0);
+      // A point seen from below stays only over something that is not (a table over a floor)
+      float z_low = std::numeric_limits<float>::infinity();
+      for (std::size_t q = b; q < e; ++q) {
+        const auto & p = pts[items[q].idx];
+        const Eigen::Vector3d d(p.x - p.vp_x, p.y - p.vp_y, p.z - p.vp_z);
+        const double c = d.allFinite() && d.norm() > 0.0 ? d.dot(n) / d.norm() : -1.0;
+        // It climbs the plane and the horizontal: a descending ray never sees an underside
+        // (a plane fitted to few points can tilt a lot)
+        if (c > graze && d.z() > graze * d.norm()) {
+          side[q - b] = 1;
+        } else {
+          z_low = std::min(z_low, p.z);
+        }
+      }
+      // Seen only from below: a ceiling over the floor it was seen from, or the crest of a slope
+      // seen from its foot, which stays: nothing under it in its cell, or only beside it (the
+      // foot of a vertical face)
+      if (std::isinf(z_low)) {
+        if (lowest) {return;}
+        std::size_t over = 0;
+        const float m = 0.25f * res;  // sampling gaps of the floor under it
+        for (std::size_t q = b; q < e; ++q) {
+          const auto & p = pts[items[q].idx];
+          over += p.x >= below_box[0] - m && p.x <= below_box[1] + m &&
+            p.y >= below_box[2] - m && p.y <= below_box[3] + m;
+        }
+        if (2 * over < e - b) {return;}
+      }
+      for (std::size_t q = b; q < e; ++q) {
+        if (side[q - b] && !(items[q].z > z_low + 0.5f * step)) {
+          keep[items[q].idx] = 0;
+          ++dropped;
+        }
+      }
+    };
+  for (std::size_t k = 0; k < items.size(); ) {
+    std::size_t b = k;
+    bool lowest = true;
+    for (++k; ; ++k) {
+      const bool cell_end = k == items.size() || items[k].key != items[b].key;
+      if (cell_end || items[k].z - items[k - 1].z > gap) {
+        if (lowest) {
+          below_box = {std::numeric_limits<float>::infinity(),
+            -std::numeric_limits<float>::infinity(), std::numeric_limits<float>::infinity(),
+            -std::numeric_limits<float>::infinity()};
+        }
+        level(b, k, lowest);
+        for (std::size_t q = b; q < k; ++q) {
+          const auto & p = pts[items[q].idx];
+          below_box = {std::min(below_box[0], p.x), std::max(below_box[1], p.x),
+            std::min(below_box[2], p.y), std::max(below_box[3], p.y)};
+        }
+        lowest = false;
+        b = k;
+      }
+      if (cell_end) {break;}
+    }
+  }
+  return dropped;
+}
+
+}  // namespace
+
+pcl::PointCloud<pcl::PointXYZ> filter_with_viewpoints(
+  const pcl::PointCloud<pcl::PointWithViewpoint> & input_points,
+  const BuildParams & params,
+  ViewpointFilterStats * stats)
+{
+  std::vector<char> keep(input_points.size(), 0);
+  for (std::size_t k = 0; k < input_points.size(); ++k) {
+    keep[k] = pcl::isFinite(input_points[k]);
+  }
+  ViewpointFilterStats st;
+  st.input = input_points.size();
+  if (params.resolution > 0.0f) {
+    if (params.carve_free_space) {st.carved = carve(input_points, params, keep);}
+    if (params.drop_seen_from_below) {
+      st.seen_from_below = drop_from_below(input_points, params, keep);
+    }
+  }
+  pcl::PointCloud<pcl::PointXYZ> out;
+  out.reserve(input_points.size());
+  for (std::size_t k = 0; k < input_points.size(); ++k) {
+    if (keep[k]) {out.push_back({input_points[k].x, input_points[k].y, input_points[k].z});}
+  }
+  if (stats) {*stats = st;}
+  return out;
+}
+
+navmap::NavMap from_points(
+  const pcl::PointCloud<pcl::PointWithViewpoint> & input_points,
+  navmap_ros_interfaces::msg::NavMap & out_msg,
+  BuildParams params)
+{
+  return from_points(filter_with_viewpoints(input_points, params), out_msg, params);
 }
 
 // ----------------- ROS PointCloud2 entry -----------------

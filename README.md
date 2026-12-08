@@ -28,6 +28,8 @@ Funded by the European Union through the Horizon Europe programme under Grant Ag
 - **Locate API**: find the NavCel under/around a 3D position using BVH acceleration and raycasting.
 - **Raytracing**: Möller–Trumbore intersection with a simple BVH for efficiency.
 - **Multi-surface support**: naturally supports multiple disconnected surfaces (e.g., separate floors).
+- **Unknown values and probabilistic occupancy**: each layer can declare the value that means "not observed"; `Occupancy.hpp` keeps log-odds occupancy (OctoMap's clamped update) in an int16 layer, with free / occupied / unknown states.
+- **Iterators** over NavCels (`navmap_core/Iterators.hpp`): box, disc, ring, polygon, distance order and segment walk; regions grow over the surface, so they never jump to another floor.
 
 ---
 
@@ -48,6 +50,8 @@ This repository is organized into several ROS 2 packages:
   - Displays surfaces and layers.  
   - Optional per-cell normal rendering.  
   - Layer-based coloring.
+  - Optional NavCel edges (*Draw Edges*, *Edge Color*), to see the triangles of the mesh.
+  - Large maps drawn in chunks; geometry patches (*Patch Topic*) rebuild only the chunks they touch.
 
 - **`navmap_tools/`**  
   Tools and utilities for building and testing NavMaps (mesh import/export, conversions, etc.)
@@ -63,18 +67,30 @@ NavMap can be built as a standalone C++ library or within a ROS 2 workspace.
 
 ### ROS 2 colcon build
 
+Run the build script from an existing checkout of this repository. It discovers
+the ROS 2 packages in the repository root and keeps generated build artifacts
+outside the source tree.
+
 ```bash
-# Clone into your ROS 2 workspace
-cd ~/ros2_ws/src
-git clone https://github.com/<your-org>/NavMap.git
+# Source the ROS 2 underlay (replace <distro> with the installed distribution).
+source /opt/ros/<distro>/setup.bash
 
-# Build
-cd ~/ros2_ws
-colcon build --packages-up-to navmap_core navmap_ros navmap_rviz_plugin navmap_tools navmap_examples
+# Build the packages in this checkout.
+./build.sh
 
-# Source workspace
-source install/setup.bash
+# Source the resulting overlay (default build location).
+source "$HOME/.cache/lyrical/ros2/install/setup.bash"
 ```
+
+To use a different build directory:
+
+```bash
+LYRICAL_BUILD_ROOT="$HOME/ros2_build/lyrical" ./build.sh
+source "$HOME/ros2_build/lyrical/install/setup.bash"
+```
+
+Additional colcon arguments can be passed through the script, for example
+`./build.sh --event-handlers console_direct+`.
 
 ### Dependencies
 
@@ -227,6 +243,143 @@ nm.set_area<uint8_t>(Eigen::Vector3f(0.8f, 0.2f, 0.0f),
 
 ---
 
+## 7b. Iterating over NavCels (`Iterators.hpp`)
+
+Visitors are called once per NavCel; returning `false` stops. Regions around a point grow from the NavCel under it through the mesh adjacency, so a disc on one floor never reaches the floor above. Reuse a `TraversalScratch` to avoid allocations.
+
+```cpp
+#include <navmap_core/Iterators.hpp>
+
+navmap::TraversalScratch scratch;
+const Eigen::Vector3f robot(2.0f, 1.0f, 0.0f);
+
+// NavCels within 0.5 m of the robot (3D distance to the centroid)
+navmap::for_each_in_disc(nm, robot, 0.5f, [&](navmap::NavCelId c) {/* ... */},
+  navmap::Metric::EUCLIDEAN, &scratch);
+
+// NavCels crossed by a sensor ray projected on the surface, with the entry/exit parameters
+navmap::for_each_on_segment(nm, robot, Eigen::Vector3f(6.0f, 3.0f, 0.0f),
+  [&](navmap::NavCelId c, float t_in, float t_out) {/* clear c */});
+
+// Nearest NavCel along the surface (geodesic order) with a free value
+navmap::for_each_by_distance(nm, seed, robot, 3.0f, [&](navmap::NavCelId c, float d) {
+    return nm.layer_get<uint8_t>("occupancy", c) != 0;  // false stops at the first free one
+  });
+```
+
+Also `for_each_in_aabb` (every surface, via the BVH), `for_each_in_ring` and `for_each_in_polygon` (XY polygon on the seed's floor). `Metric::GEODESIC` measures along the surface and bends around borders; it is about 80 times costlier than `EUCLIDEAN`, so use it for occasional queries.
+
+---
+
+## 7c. Unknown values and log-odds occupancy (`Occupancy.hpp`)
+
+```cpp
+#include <navmap_core/Occupancy.hpp>
+
+nm.add_layer<float>("elevation", "terrain height", "m", 0.0f);
+nm.set_layer_unknown("elevation", std::numeric_limits<double>::quiet_NaN());  // NaN = not surveyed
+bool unseen = nm.is_unknown("elevation", cid);
+
+navmap::OccupancyLayer occ(nm);   // int16 layer "occupancy_logodds", all unknown
+occ.miss(crossed_cid);            // a ray crossed it
+occ.hit(end_cid);                 // a ray ended on it
+if (occ.state(cid) == navmap::OccupancyState::OCCUPIED) {/* ... */}
+```
+
+The unknown value, description and unit of each layer travel in the message and in the file. Which NavCels a ray hits or crosses is up to the algorithm using it (see `for_each_on_segment`). `ros2 launch navmap_examples unknown_occupancy.launch.py` shows both in RViz2 (build with `-DBUILD_ROS_EXAMPLES=ON`).
+
+---
+
+## 7d. Incremental updates (change tracking, `DistanceField.hpp`)
+
+Layers record which NavCels changed since the last `clear_changes()` (`layer_set`, `OccupancyLayer`; bulk writes mark the whole layer), so a consumer only reprocesses what changed. `DistanceField` keeps a distance-to-seed field up to date from the seed cells added and removed:
+
+```cpp
+#include <navmap_core/DistanceField.hpp>
+
+navmap::DistanceField df(nm, /*from_boundary=*/true, /*max_distance=*/0.7f);
+df.compute(lethal_cells);                       // once
+df.update(newly_lethal, no_longer_lethal);      // every cycle: cost of the area that changes
+for (navmap::NavCelId c : df.changed()) {/* recompute the cost of c from df[c] */}
+```
+
+With a finite `max_distance` the field is exact (straight distance to the nearest seed reaching the NavCel over the surface), and identical after any sequence of updates to a full recomputation.
+
+---
+
+## 7e. Geometric descriptors (`Descriptors.hpp`)
+
+`navmap::compute_descriptors(nm)` adds F32 layers per NavCel: `slope` (deg), `roughness` (RMS distance to the plane fitted in a disc, m), `step` (height span in a small disc, m) and `clearance` (free height to the next surface of the map above, m; +inf if none). Discs grow over the surface, so floors never mix. They only describe the surface: weighing them into a cost is up to the planner.
+
+---
+
+## 7f. Links between surfaces (`SurfaceLink`)
+
+Stairs, elevators or doors between NavCels that do not share an edge. The map only records them; whether a robot can take one, and at which cost, is up to the planner. They travel in the message and the file, and RViz2 draws them (*Draw Links*).
+
+```cpp
+nm.add_link(ground_cid, upper_cid, navmap::LinkType::ELEVATOR);            // both ways
+nm.add_link(top_cid, bottom_cid, navmap::LinkType::STAIRS, 4.5f, false);   // one way, 4.5 m
+for (std::uint32_t i : nm.links_from(cid)) {const auto & l = nm.links()[i]; /* ... */}
+```
+
+---
+
+## 7g. Combining layers (`Combine.hpp`)
+
+Each source keeps its own layer (a static prior, obstacles from a sensor, a keep-out zone), and a master layer is composed from them with `navmap::combine_layer(nm, dst, src, op, options)`. The operators are those of costmap_2d: `OVERWRITE`, `TRUE_OVERWRITE`, `MAX`, `MAX_KEEP_UNKNOWN`, `MIN` and `ADD` (saturating at `options.cap`). Each layer's declared unknown value is respected, types may differ, `options.cells` restricts the work to the cells that changed, and `options.provenance` names a U8 layer that records which source set each cell. Clearing the sensor layer never erases the prior, because the sensor never writes it. The cost values (`navmap_core/Costs.hpp`) are those of costmap_2d.
+
+```cpp
+#include <navmap_core/Combine.hpp>
+
+navmap::CombineOptions o;
+o.provenance = "source";
+o.source_id = 1;
+navmap::combine_layer(nm, "cost", "prior", navmap::CombineOp::TRUE_OVERWRITE, o);
+o.source_id = 2;
+o.cells = nm.layers.get("obstacles")->changed();
+navmap::combine_layer(nm, "cost", "obstacles", navmap::CombineOp::MAX, o);
+```
+
+---
+
+## 7h. Simplification that keeps the layers (`Simplify.hpp`)
+
+`navmap::simplify(nm, params)` merges NavCels where the surface is flat (within `max_error`) and the layers have the same value, and keeps the original ones where they change: every layer keeps its value at every point, open edges keep their shape and the topology does not change (floors, holes, links). `max_edge_length` bounds the NavCel size. Layers that are per-cell geometry (`elevation`, `support` from `from_points`) go in `ignore_layers`.
+
+```bash
+ros2 run navmap_tools navmap_simplify in.navmap out.navmap --max-error 0.02 \
+  --ignore-layer elevation --ignore-layer support
+```
+
+| Map (playgrounds) | NavCels | `max_error` | After | File (zlib) |
+|---|---|---|---|---|
+| `home2_20cm` (occupancy grid) | 10 716 | 0.02 m | 22.6 % | 248 KB → 16 KB |
+| `warehouse_20cm` (occupancy grid) | 18 720 | 0.02 m | 21.4 % | 433 KB → 25 KB |
+| `parking_garage` (`from_points`) | 38 543 | 0.02 / 0.1 m | 10.6 / 4.2 % | 1.06 MB → 56 / 24 KB |
+| `excavation_urjc` (`from_points`) | 29 728 | 0.02 / 0.1 m | 67 / 38 % | 822 KB → 235 / 142 KB |
+
+---
+
+## 7i. Clouds with sensor positions (`from_points` with viewpoints)
+
+A cloud whose points keep the position of the sensor that saw them (`pcl::PointWithViewpoint`: `vp_x`, `vp_y`, `vp_z`) tells free space from occupied space, which a bare cloud cannot. `from_points` takes it and cleans the cloud before meshing (`filter_with_viewpoints`):
+
+- **Free-space carving** (`carve_free_space`): points in voxels that rays went through more often than they hit them are dropped: people walking during the mapping, noise, spikes. Rays grazing a floor or running along a wall do not carve it.
+- **Faces seen from below** (`drop_seen_from_below`): a ceiling or the underside of a slab is never a floor. Undersides over a floor (a table) stay, as they still take free height.
+
+```cpp
+pcl::PointCloud<pcl::PointWithViewpoint> cloud;  // each scan: its points and the sensor position
+navmap_ros::BuildParams p;
+p.resolution = 0.2;
+navmap_ros_interfaces::msg::NavMap msg;
+navmap::NavMap nm = navmap_ros::from_points(cloud, msg, p);
+```
+
+The ray traversal runs in parallel with OpenMP when it is available. On simulated lidar over the playgrounds' parking garage (0.2 m), the area of the map that is not floor (ceilings seen from below) goes from 15.5 % to 1.0 %; on the scans of a real two-floor building, the route the robot drove lies on one surface, against six from the bare cloud.
+
+---
+
 ## 8. Serialize to / from ROS messages
 
 Conversion functions are provided in `navmap_ros`:
@@ -244,21 +397,40 @@ navmap::NavMap nm2 = navmap_ros::from_msg(msg);
 
 ---
 
-## 9. Save and load from disk
+### Layer updates
 
-NavMap supports saving and loading using YAML + mesh files:
+`navmap_ros::to_layer_update_msg(nm, "obstacles")` publishes only what changed since the layer's last `clear_changes()`: a sparse `NavMapLayer` (`indices` + values) when few NavCels changed, the full layer otherwise. Every `NavMap` and `NavMapLayer` message carries the map's `geometry_id`, so `from_msg` (and RViz2) reject updates meant for another geometry.
+
+### Geometry patches
+
+A map whose geometry changes in a few places (e.g. a simplified copy that merges and splits NavCels) can send only those changes instead of the whole map. `navmap_ros::to_patch_msg(nm, base_geometry_id, first_vertex, navcels, surfaces)` builds a `NavMapPatch` with the new vertices (from `first_vertex` on), the rewritten NavCels (with their vertices and the value of every layer) and the replaced surfaces; links are always sent whole. The receiver applies it to the last map it has with `navmap_ros::apply_patch(patch, msg)`, which returns `false` and leaves `msg` untouched if `msg` is not the patch's base map (`geometry_id != base_geometry_id`) or the patch does not fit it: then it must wait for a full map. The RViz2 NavMap display subscribes to `<topic>_patch` by default (*Patch Topic*).
 
 ```cpp
-#include <navmap_ros/map_io.hpp>
+// publisher: the whole map the first time, patches afterwards
+auto patch = navmap_ros::to_patch_msg(nm, last_sent_geometry_id, first_new_vertex,
+                                      changed_navcels, changed_surfaces, header);
+patch_pub->publish(patch);
+last_sent_geometry_id = nm.geometry_id();
 
-// Save NavMap to disk
-navmap_ros::saveMapToFile(nm, "/tmp/navmap.yaml");
-
-// Load NavMap from disk
-navmap::NavMap nm3 = navmap_ros::loadMapFromYaml("/tmp/navmap.yaml");
+// receiver
+if (!navmap_ros::apply_patch(*patch, last_map_msg)) { /* wait for a full map */ }
 ```
 
 ---
+
+## 9. Save and load from disk
+
+```cpp
+#include <navmap_ros/navmap_io.hpp>
+
+navmap_ros::io::save_to_file(nm, "/tmp/map.navmap");     // zlib-compressed by default
+navmap::NavMap nm3;
+navmap_ros::io::load_from_file("/tmp/map.navmap", nm3);
+```
+
+---
+
+> **File format.** `.navmap` files are version 2: the CDR-serialized `NavMap` message (layer metadata, int16 layers, links, geometry id), zlib-compressed by default (`SaveOptions::compression`, `level`). zlib is available on every ROS distro and in the Python standard library. Version 1 files, and files without header, still load: they are migrated with a deprecation warning and rewritten in place when the location is writable.
 
 ## 10. Classic low-level API
 

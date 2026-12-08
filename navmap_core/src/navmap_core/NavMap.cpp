@@ -60,6 +60,8 @@ NavMap::NavMap(const NavMap & other)
   layer_meta = other.layer_meta;
   navcel_surface_ = other.navcel_surface_;
   nonmanifold_edges_ = other.nonmanifold_edges_;
+  links_ = other.links_;
+  link_index_dirty_ = true;
 
   geometry_dirty_ = true;
   geometry_fp_ = 0;
@@ -142,7 +144,7 @@ NavMap & NavMap::operator=(const NavMap & other)
     for (const auto & name : other.layers.list()) {
       auto src_base = other.layers.get(name);
       if (!src_base) {continue;}
-
+      // (a layer of the same name and another type is replaced by add_or_get)
       switch (src_base->type()) {
         case LayerType::U8: {
             auto src = std::dynamic_pointer_cast<LayerView<uint8_t>>(src_base);
@@ -168,11 +170,21 @@ NavMap & NavMap::operator=(const NavMap & other)
             if (!same_hash) {dst->set_data(src->data());}
             break;
           }
+        case LayerType::I16: {
+            auto src = std::dynamic_pointer_cast<LayerView<int16_t>>(src_base);
+            auto dst = layers.add_or_get<int16_t>(name, navcels.size(), layer_type_tag<int16_t>());
+            const bool same_size = dst->data().size() == src->data().size();
+            const bool same_hash = same_size && (dst->content_hash() == src->content_hash());
+            if (!same_hash) {dst->set_data(src->data());}
+            break;
+          }
         default: break;
       }
     }
 
     layer_meta = other.layer_meta;
+    links_ = other.links_;
+    link_index_dirty_ = true;
     return *this;
   }
 
@@ -185,6 +197,8 @@ NavMap & NavMap::operator=(const NavMap & other)
   layer_meta = other.layer_meta;
   navcel_surface_ = other.navcel_surface_;
   nonmanifold_edges_ = other.nonmanifold_edges_;
+  links_ = other.links_;
+  link_index_dirty_ = true;
 
   geometry_dirty_ = true;
   return *this;
@@ -203,6 +217,8 @@ NavMap & NavMap::operator=(NavMap && other) noexcept
   layer_meta = std::move(other.layer_meta);
   navcel_surface_ = std::move(other.navcel_surface_);
   nonmanifold_edges_ = other.nonmanifold_edges_;
+  links_ = std::move(other.links_);
+  link_index_dirty_ = true;
 
   geometry_fp_ = other.geometry_fp_;
   geometry_dirty_ = other.geometry_dirty_;
@@ -423,8 +439,16 @@ inline float box_sq_dist(const AABB & box, const Vec3 & p)
 
 void NavMap::rebuild_geometry_accels()
 {
+  rebuild_geometry_accels(true, true);
+}
+
+void NavMap::rebuild_geometry_accels(
+  bool rebuild_adjacency, bool rebuild_bvh, bool recompute_normals)
+{
+  geometry_dirty_ = true;
   // Normals and areas.
   for (auto & c : navcels) {
+    if (!recompute_normals) {break;}
     Vec3 a = positions.at(c.v[0]);
     Vec3 b = positions.at(c.v[1]);
     Vec3 d = positions.at(c.v[2]);
@@ -433,16 +457,59 @@ void NavMap::rebuild_geometry_accels()
   }
 
   // Topological neighbors.
-  build_adjacency();
+  if (rebuild_adjacency) {build_adjacency();}
 
   // Per-surface BVH and seed grid.
-  for (auto & s : surfaces) {
-    build_surface_bvh(s);
+  if (rebuild_bvh) {
+    for (auto & s : surfaces) {
+      build_surface_bvh(s);
+    }
   }
   build_navcel_surface_index_();
+  build_surface_tree_();
 
   // NOTE: Layers are per-NavCel; if navcels size changed, caller may
   // choose to call layers.resize_all(navcels.size()) externally.
+}
+
+void NavMap::build_surface_tree_()
+{
+  surface_tree_.clear();
+  surface_tree_prims_.clear();
+  surface_tree_surfaces_ = surfaces.size();
+  std::vector<std::uint32_t> & prims = surface_tree_prims_;
+  for (std::size_t s = 0; s < surfaces.size(); ++s) {
+    if (!surfaces[s].bvh.empty()) {prims.push_back(static_cast<std::uint32_t>(s));}
+  }
+  if (prims.empty()) {return;}
+  surface_tree_.reserve(2 * prims.size());
+  auto centre = [&](std::uint32_t s, int axis) {
+      return 0.5f * (surfaces[s].aabb.min[axis] + surfaces[s].aabb.max[axis]);
+    };
+  std::function<int(int, int)> build = [&](int begin, int end) -> int {
+      BVHNode node;
+      for (int i = begin; i < end; ++i) {
+        node.box.expand(surfaces[prims[i]].aabb);
+      }
+      const int idx = static_cast<int>(surface_tree_.size());
+      surface_tree_.push_back(node);
+      if (end - begin <= 2) {
+        surface_tree_[idx].start = begin;
+        surface_tree_[idx].count = end - begin;
+        return idx;
+      }
+      const int axis = surface_tree_[idx].box.longest_axis();
+      const int mid = (begin + end) / 2;
+      std::nth_element(
+        prims.begin() + begin, prims.begin() + mid, prims.begin() + end,
+        [&](std::uint32_t a, std::uint32_t b) {return centre(a, axis) < centre(b, axis);});
+      const int left = build(begin, mid);
+      const int right = build(mid, end);
+      surface_tree_[idx].left = left;
+      surface_tree_[idx].right = right;
+      return idx;
+    };
+  build(0, static_cast<int>(prims.size()));
 }
 
 // -----------------------------------------------------------------------------
@@ -530,10 +597,30 @@ bool NavMap::closest_hit_(const Vec3 & o, const Vec3 & d, float t_max, RayHit & 
     order = heap_buf.data();
   }
   std::size_t n = 0;
-  for (std::size_t s = 0; s < surfaces.size(); ++s) {
-    float t_in;
-    if (!surfaces[s].bvh.empty() && ray_box_entry(surfaces[s].aabb, o, d, t_max, t_in)) {
-      order[n++] = {t_in, static_cast<std::uint32_t>(s)};
+  if (surface_tree_valid_()) {
+    // Only the surfaces whose boxes the ray enters
+    NodeStack stack;
+    stack.push(0);
+    while (!stack.empty()) {
+      const BVHNode & node = surface_tree_[stack.pop()];
+      float t_in;
+      if (!ray_box_entry(node.box, o, d, t_max, t_in)) {continue;}
+      if (!node.is_leaf()) {
+        stack.push(node.left);
+        stack.push(node.right);
+        continue;
+      }
+      for (int i = node.start; i < node.start + node.count; ++i) {
+        const std::uint32_t s = surface_tree_prims_[i];
+        if (ray_box_entry(surfaces[s].aabb, o, d, t_max, t_in)) {order[n++] = {t_in, s};}
+      }
+    }
+  } else {
+    for (std::size_t s = 0; s < surfaces.size(); ++s) {
+      float t_in;
+      if (!surfaces[s].bvh.empty() && ray_box_entry(surfaces[s].aabb, o, d, t_max, t_in)) {
+        order[n++] = {t_in, static_cast<std::uint32_t>(s)};
+      }
     }
   }
   std::sort(order, order + n);
@@ -856,6 +943,40 @@ bool NavMap::closest_navcel(
     s_end = static_cast<size_t>(restrict_surface + 1);
   }
 
+  if (restrict_surface < 0 && surface_tree_valid_()) {
+    // Nearest boxes first, pruning boxes farther than the best so far
+    NodeStack stack;
+    stack.push(0);
+    while (!stack.empty()) {
+      const BVHNode & node = surface_tree_[stack.pop()];
+      if (box_sq_dist(node.box, p_world) > best_sq) {continue;}
+      if (!node.is_leaf()) {
+        const bool left_first = box_sq_dist(surface_tree_[node.left].box, p_world) <=
+          box_sq_dist(surface_tree_[node.right].box, p_world);
+        stack.push(left_first ? node.right : node.left);
+        stack.push(left_first ? node.left : node.right);
+        continue;
+      }
+      for (int i = node.start; i < node.start + node.count; ++i) {
+        const std::uint32_t s = surface_tree_prims_[i];
+        if (box_sq_dist(surfaces[s].aabb, p_world) > best_sq) {continue;}
+        NavCelId cid_s = 0;
+        Vec3 q_s(0.0f, 0.0f, 0.0f);
+        float best_sq_s = best_sq;
+        if (surface_closest_navcel(surfaces[s], p_world, cid_s, q_s, best_sq_s) &&
+          best_sq_s < best_sq)
+        {
+          best_sq = best_sq_s;
+          best_q = q_s;
+          best_cid = cid_s;
+          best_s = s;
+          any = true;
+        }
+      }
+    }
+    s_end = s_begin;  // done: skip the linear loop
+  }
+
   for (size_t s = s_begin; s < s_end; ++s) {
     const auto & surf = surfaces[s];
 
@@ -932,6 +1053,7 @@ bool NavMap::remove_surface(std::size_t surface_index)
 
 uint32_t NavMap::add_vertex(const Eigen::Vector3f & p)
 {
+  geometry_dirty_ = true;
   positions.x.push_back(p.x());
   positions.y.push_back(p.y());
   positions.z.push_back(p.z());
@@ -940,6 +1062,7 @@ uint32_t NavMap::add_vertex(const Eigen::Vector3f & p)
 
 NavCelId NavMap::add_navcel(uint32_t v0, uint32_t v1, uint32_t v2)
 {
+  geometry_dirty_ = true;
   NavCel t; t.v[0] = v0; t.v[1] = v1; t.v[2] = v2;
   navcels.push_back(t);
   return static_cast<NavCelId>(navcels.size() - 1);
@@ -1101,17 +1224,6 @@ bool NavMap::locate_navcel(
 
 // ---- Distance field ----
 
-namespace
-{
-inline float point_segment_distance(const Vec3 & p, const Vec3 & a, const Vec3 & b)
-{
-  const Vec3 ab = b - a;
-  const float len2 = ab.squaredNorm();
-  const float t = len2 > 0.0f ? std::clamp((p - a).dot(ab) / len2, 0.0f, 1.0f) : 0.0f;
-  return (p - (a + t * ab)).norm();
-}
-}  // namespace
-
 std::vector<float> NavMap::distance_field(
   const std::vector<NavCelId> & seed_cells, bool from_boundary, float max_distance) const
 {
@@ -1173,6 +1285,47 @@ std::vector<float> NavMap::distance_field(
   return dist;
 }
 
+// ---- Links ----
+std::size_t NavMap::add_link(
+  NavCelId from, NavCelId to, LinkType type, float length, bool bidirectional)
+{
+  if (from >= navcels.size() || to >= navcels.size() || from == to) {return kInvalidLink;}
+  if (length < 0.0f) {length = (navcel_centroid(to) - navcel_centroid(from)).norm();}
+  links_.push_back({from, to, type, length, bidirectional});
+  link_index_dirty_ = true;
+  return links_.size() - 1;
+}
+
+bool NavMap::remove_link(std::size_t index)
+{
+  if (index >= links_.size()) {return false;}
+  links_[index] = links_.back();
+  links_.pop_back();
+  link_index_dirty_ = true;
+  return true;
+}
+
+void NavMap::clear_links()
+{
+  links_.clear();
+  link_index_dirty_ = true;
+}
+
+const std::vector<std::uint32_t> & NavMap::links_from(NavCelId cid) const
+{
+  static const std::vector<std::uint32_t> kEmpty;
+  if (link_index_dirty_ || link_index_.size() != navcels.size()) {
+    link_index_.assign(navcels.size(), {});
+    for (std::uint32_t i = 0; i < links_.size(); ++i) {
+      const auto & l = links_[i];
+      if (l.from < navcels.size()) {link_index_[l.from].push_back(i);}
+      if (l.bidirectional && l.to < navcels.size()) {link_index_[l.to].push_back(i);}
+    }
+    link_index_dirty_ = false;
+  }
+  return cid < link_index_.size() ? link_index_[cid] : kEmpty;
+}
+
 // ---- Layers ----
 bool NavMap::has_layer(const std::string & name) const
 {
@@ -1192,6 +1345,7 @@ std::string NavMap::layer_type_name(const std::string & name) const
       case LayerType::U8:  return "uint8";
       case LayerType::F32: return "float";
       case LayerType::F64: return "double";
+      case LayerType::I16: return "int16";
       default: break;
     }
   }
@@ -1203,6 +1357,21 @@ std::optional<LayerMeta> NavMap::get_layer_meta(const std::string & name) const
   auto it = layer_meta.find(name);
   if (it == layer_meta.end()) {return std::nullopt;}
   return it->second;
+}
+
+void NavMap::set_layer_unknown(const std::string & name, double value)
+{
+  layer_meta[name].unknown = value;
+}
+
+bool NavMap::is_unknown(const std::string & name, NavCelId cid) const
+{
+  const auto it = layer_meta.find(name);
+  if (it == layer_meta.end() || !it->second.unknown) {return false;}
+  const double u = *it->second.unknown;
+  const double v = layer_get<double>(name, cid, std::numeric_limits<double>::quiet_NaN());
+  if (std::isnan(u)) {return std::isnan(v) && has_layer(name) && cid < layer_size(name);}
+  return v == u;
 }
 
 std::vector<std::string> NavMap::list_layers() const

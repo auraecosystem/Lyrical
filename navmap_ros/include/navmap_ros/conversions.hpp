@@ -36,7 +36,9 @@
  * The reverse conversion reuses that layer when present.
  */
 
+#include <cstdint>
 #include <string>
+#include <vector>
 
 #include "Eigen/Core"
 #include "pcl/point_cloud.h"
@@ -45,7 +47,9 @@
 #include "sensor_msgs/msg/point_cloud2.hpp"
 #include "navmap_ros_interfaces/msg/nav_map.hpp"
 #include "navmap_ros_interfaces/msg/nav_map_layer.hpp"
+#include "navmap_ros_interfaces/msg/nav_map_patch.hpp"
 #include "nav_msgs/msg/occupancy_grid.hpp"
+#include "navmap_core/Costs.hpp"
 #include "navmap_core/NavMap.hpp"
 
 /**
@@ -55,25 +59,12 @@
 namespace navmap_ros
 {
 
-/**
- * @name Costmap value semantics
- * @brief Standardized occupancy/cost values used when projecting NavMap layers
- *        onto a 2D grid (compatible with `costmap_2d` conventions).
- *
- * These constants follow the same meaning as in `costmap_2d`:
- *  - `NO_INFORMATION` (255): Unknown or unobserved area.
- *  - `LETHAL_OBSTACLE` (254): Non-traversable obstacle.
- *  - `INSCRIBED_INFLATED_OBSTACLE` (253): Inside the robot’s inscribed radius.
- *  - `MAX_NON_OBSTACLE` (252): Highest cost still considered traversable.
- *  - `FREE_SPACE` (0): Known free space.
- * @{
- */
-constexpr uint8_t NO_INFORMATION = 255;
-constexpr uint8_t LETHAL_OBSTACLE = 254;
-constexpr uint8_t INSCRIBED_INFLATED_OBSTACLE = 253;
-constexpr uint8_t MAX_NON_OBSTACLE = 252;
-constexpr uint8_t FREE_SPACE = 0;
-/** @} */  // end of Costmap value semantics group
+// Cost values (costmap_2d convention), defined in navmap_core/Costs.hpp
+using navmap::NO_INFORMATION;
+using navmap::LETHAL_OBSTACLE;
+using navmap::INSCRIBED_INFLATED_OBSTACLE;
+using navmap::MAX_NON_OBSTACLE;
+using navmap::FREE_SPACE;
 
 // --------- NavMap <-> ROS message ---------
 
@@ -151,6 +142,43 @@ navmap_ros_interfaces::msg::NavMapLayer to_msg(
   const std::string & layer);
 
 /**
+ * @brief Layer update with only what changed since the layer's last clear_changes().
+ *
+ * Sparse (indices + values) when few NavCels changed one by one; the full layer when the whole
+ * layer changed, nothing did, or more than @p max_sparse_fraction of it did. Carries the
+ * geometry id, so a receiver can reject an update for another map. Does not clear the changes.
+ *
+ * @throw std::runtime_error If the layer does not exist.
+ */
+navmap_ros_interfaces::msg::NavMapLayer to_layer_update_msg(
+  const navmap::NavMap & nm, const std::string & layer,
+  const std_msgs::msg::Header & header = std_msgs::msg::Header(),
+  float max_sparse_fraction = 0.25f);
+
+/**
+ * @brief Patch with what changed in @p nm since a map with geometry @p base_geometry_id was sent.
+ *
+ * The caller knows what changed: the vertices from @p first_vertex on are new, the NavCels in
+ * @p navcels were rewritten (they carry their vertices and the value of every layer) and the
+ * surfaces in @p surfaces were replaced. Links are always sent whole.
+ */
+navmap_ros_interfaces::msg::NavMapPatch to_patch_msg(
+  const navmap::NavMap & nm, std::uint64_t base_geometry_id, std::uint32_t first_vertex,
+  const std::vector<std::uint32_t> & navcels, const std::vector<std::size_t> & surfaces,
+  const std_msgs::msg::Header & header = std_msgs::msg::Header());
+
+/**
+ * @brief Applies @p patch to the NavMap message @p msg (the map a receiver keeps).
+ *
+ * @return false, leaving @p msg untouched, if @p msg is not the patch's base map
+ *         (geometry_id != base_geometry_id) or the patch does not fit it (missing vertices,
+ *         indices out of range, layers of another type): the receiver must wait for a full map.
+ */
+bool apply_patch(
+  const navmap_ros_interfaces::msg::NavMapPatch & patch,
+  navmap_ros_interfaces::msg::NavMap & msg);
+
+/**
  * @brief Import a single NavMapLayer message into a NavMap.
  *
  * If the layer already exists in @p nm, it is overwritten. Otherwise, it is created.
@@ -161,11 +189,13 @@ navmap_ros_interfaces::msg::NavMapLayer to_msg(
  * @param[out] header Header extracted from the message.
  *
  * @details
- *  - The function verifies that the length of the populated data array matches
- *    the number of triangles (NavCels) in @p nm.
- *  - Exactly one of the arrays `data_u8`, `data_f32`, or `data_f64` must be set.
+ *  - Exactly one of the arrays `data_u8`, `data_f32`, `data_f64` or `data_i16` must be set.
+ *  - With `indices`, only those NavCels are written (sparse update of an existing layer of the
+ *    same type); without them, the whole layer is replaced, with its metadata.
+ *  - A message whose `geometry_id` is set and differs from nm.geometry_id() is rejected.
  *
- * @throw std::runtime_error If sizes are inconsistent or the message is ill-formed.
+ * @throw std::runtime_error If the message belongs to another geometry, a sparse update does
+ *        not match its layer, or the type is unsupported.
  */
 void from_msg(
   const navmap_ros_interfaces::msg::NavMapLayer & msg,
@@ -292,10 +322,28 @@ struct BuildParams
   /** @brief Enclosed empty regions up to this area (square meters) are filled (0 = none). */
   float max_hole_area = 1.0f;
 
-  /** @brief Points standing on a floor (above its lowest max_dz slice) needed to make it an
-   *  obstacle; fewer, and fewer than the floor's own, are noise (people passing while
-   *  mapping). A wall always counts: it outnumbers its own base. */
-  int min_obstacle_points = 3;
+  /** @brief With viewpoints: drop the points in space that rays went through (people, noise). */
+  bool carve_free_space = true;
+
+  /** @brief With viewpoints: drop the faces only seen from below (ceilings, slab undersides). */
+  bool drop_seen_from_below = true;
+
+  /** @brief Voxel size (meters) of the free-space carving (0 = max(0.1, resolution / 2)). */
+  float carve_voxel = 0.0f;
+
+  /** @brief Rays carve only their first carve_max_range meters. */
+  float carve_max_range = 20.0f;
+
+  /** @brief A voxel is carved when rays went through it more than carve_ratio times its hits. */
+  float carve_ratio = 1.0f;
+};
+
+/** @brief Points removed by filter_with_viewpoints(). */
+struct ViewpointFilterStats
+{
+  std::size_t input = 0;
+  std::size_t carved = 0;        // in space that rays went through
+  std::size_t seen_from_below = 0;
 };
 
 /**
@@ -328,6 +376,39 @@ struct BuildParams
   */
 navmap::NavMap from_points(
   const  pcl::PointCloud<pcl::PointXYZ> & input_points,
+  navmap_ros_interfaces::msg::NavMap & out_msg,
+  BuildParams params);
+
+/**
+ * @brief Clean a cloud with the sensor position of each point (`vp_x`, `vp_y`, `vp_z`).
+ *
+ * @details
+ *  - Free-space carving (carve_free_space): each ray counts a pass in the occupied voxels it
+ *    crosses under their highest point, from its viewpoint up to a margin before its point that
+ *    grows as the ray grazes (v / sin(elevation), at most for 15 degrees). Passes along a planar
+ *    voxel (under 15 degrees, a wall) do not count. Voxels with at least two passes and more
+ *    than carve_ratio passes per hit are dropped.
+ *  - Seen from below (drop_seen_from_below): in each XY cell and thin level (as in from_points;
+ *    up to two steps tall: a ceiling, a slab), a point whose ray climbs both the level's plane
+ *    and the horizontal by more than 1 degree is seen from below. Walls, faces steeper than
+ *    max_slope_deg and tall levels (a slope's face, a table over a floor) are left out. It is
+ *    dropped unless the level has something not seen from below under it, as it still takes
+ *    free height. A level seen only from below is dropped when most of it lies over a lower level
+ *    of its cell (a ceiling over the floor it was seen from); otherwise it stays (the crest of
+ *    a slope seen from its foot).
+ */
+pcl::PointCloud<pcl::PointXYZ> filter_with_viewpoints(
+  const pcl::PointCloud<pcl::PointWithViewpoint> & input_points,
+  const BuildParams & params,
+  ViewpointFilterStats * stats = nullptr);
+
+/**
+ * @brief Build a NavMap from a cloud with the sensor position of each point.
+ *
+ * Same as the PointXYZ overload, on the cloud cleaned by filter_with_viewpoints().
+ */
+navmap::NavMap from_points(
+  const pcl::PointCloud<pcl::PointWithViewpoint> & input_points,
   navmap_ros_interfaces::msg::NavMap & out_msg,
   BuildParams params);
 
