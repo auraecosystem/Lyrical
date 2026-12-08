@@ -28,6 +28,10 @@ nm.rebuild_geometry_accels();
 // Add a layer of type float called "cost"
 auto cost = nm.add_layer<float>("cost", "Traversal cost", "" , 0.0f);
 double v = nm.layer_get<double>("cost", c0);  // → 1.0
+double val = nm.sample_layer_at("cost", Eigen::Vector3f(0.2f, 0.8f, 1.0f), -1.0);
+if (!std::isnan(val)) {
+  std::cout << "Cost at (0.2,0.8) is " << val << std::endl;
+}
 size_t surf_idx;
 NavCelId cid;
 Eigen::Vector3f bary, hit;
