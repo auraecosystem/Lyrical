@@ -60,3 +60,19 @@ if (ok) {
 // Assign values to each triangle
 nm.layer_set<float>("cost", c0, 1.0f);
 nm.layer_set<float>("cost", c1, 5.0f);
+// Add an occupancy layer
+nm.add_layer<uint8_t>("occupancy", "Occupancy", "%", 0);
+
+// Mark a circular area at (0.5,0.5) with radius 0.3
+nm.set_area<uint8_t>(Eigen::Vector3f(0.5f, 0.5f, 0.0f),
+                     (uint8_t)254,
+                     "occupancy",
+                     navmap::AreaShape::CIRCULAR,
+                     0.3f);
+
+// Mark a rectangular area centered at (0.8,0.2)
+nm.set_area<uint8_t>(Eigen::Vector3f(0.8f, 0.2f, 0.0f),
+                     (uint8_t)200,
+                     "occupancy",
+                     navmap::AreaShape::RECTANGULAR,
+                     0.35f);
