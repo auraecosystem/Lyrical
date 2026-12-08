@@ -67,18 +67,30 @@ NavMap can be built as a standalone C++ library or within a ROS 2 workspace.
 
 ### ROS 2 colcon build
 
+Run the build script from an existing checkout of this repository. It discovers
+the ROS 2 packages in the repository root and keeps generated build artifacts
+outside the source tree.
+
 ```bash
-# Clone into your ROS 2 workspace
-cd ~/ros2_ws/src
-git clone https://github.com/<auraecosystem>/NavMap.git
+# Source the ROS 2 underlay (replace <distro> with the installed distribution).
+source /opt/ros/<distro>/setup.bash
 
-# Build
-cd ~/ros2_ws
-colcon build --packages-up-to navmap_core navmap_ros navmap_rviz_plugin navmap_tools navmap_examples
+# Build the packages in this checkout.
+./build.sh
 
-# Source workspace
-source install/setup.bash
+# Source the resulting overlay (default build location).
+source "$HOME/.cache/lyrical/ros2/install/setup.bash"
 ```
+
+To use a different build directory:
+
+```bash
+LYRICAL_BUILD_ROOT="$HOME/ros2_build/lyrical" ./build.sh
+source "$HOME/ros2_build/lyrical/install/setup.bash"
+```
+
+Additional colcon arguments can be passed through the script, for example
+`./build.sh --event-handlers console_direct+`.
 
 ### Dependencies
 
