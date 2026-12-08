@@ -1,0 +1,27 @@
+#include <navmap_core/NavMap.hpp>
+#include <Eigen/Core>
+
+using navmap::NavMap;
+using navmap::NavCelId;
+
+NavMap nm;
+
+// Create a surface
+std::size_t surf_idx = nm.create_surface("map");
+
+// Add 4 vertices of a unit square (z=0)
+uint32_t v0 = nm.add_vertex({0.f, 0.f, 0.f});
+uint32_t v1 = nm.add_vertex({1.f, 0.f, 0.f});
+uint32_t v2 = nm.add_vertex({1.f, 1.f, 0.f});
+uint32_t v3 = nm.add_vertex({0.f, 1.f, 0.f});
+
+// Add 2 triangles
+NavCelId c0 = nm.add_navcel(v0, v1, v2);
+NavCelId c1 = nm.add_navcel(v0, v2, v3);
+
+// Assign them to the surface
+nm.add_navcel_to_surface(surf_idx, c0);
+nm.add_navcel_to_surface(surf_idx, c1);
+
+// Build normals, adjacency, BVH, etc.
+nm.rebuild_geometry_accels();
