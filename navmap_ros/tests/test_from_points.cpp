@@ -757,7 +757,6 @@ TEST(FromPoints, PotholeIsNotLiftedToTheFloor)
   const NavMap nm = build(cloud, params(0.3f));
   expect_clean_mesh(nm);
   EXPECT_FALSE(has_cell_near(nm, 4.8f, 4.8f, 0.0f, 0.05f));
-}
 
 // ----------------- Clouds with viewpoints -----------------
 
