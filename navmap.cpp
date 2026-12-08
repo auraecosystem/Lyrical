@@ -25,6 +25,19 @@ nm.add_navcel_to_surface(surf_idx, c1);
 
 // Build normals, adjacency, BVH, etc.
 nm.rebuild_geometry_accels();
+NavCelId hit_cid;
+float t;
+Eigen::Vector3f hit_pt;
+
+bool hit = nm.raycast(
+  Eigen::Vector3f(0.5f, 0.5f, 2.0f),   // origin
+  Eigen::Vector3f(0.0f, 0.0f, -1.0f),  // direction
+  hit_cid, t, hit_pt);
+
+if (hit) {
+  std::cout << "Ray hit NavCel " << hit_cid
+            << " at " << hit_pt.transpose() << std::endl;
+}
 // Add a layer of type float called "cost"
 auto cost = nm.add_layer<float>("cost", "Traversal cost", "" , 0.0f);
 double v = nm.layer_get<double>("cost", c0);  // → 1.0
