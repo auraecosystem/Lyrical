@@ -70,7 +70,7 @@ NavMap can be built as a standalone C++ library or within a ROS 2 workspace.
 ```bash
 # Clone into your ROS 2 workspace
 cd ~/ros2_ws/src
-git clone https://github.com/<your-org>/NavMap.git
+git clone https://github.com/<auraecosystem>/NavMap.git
 
 # Build
 cd ~/ros2_ws
