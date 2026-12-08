@@ -28,6 +28,18 @@ nm.rebuild_geometry_accels();
 // Add a layer of type float called "cost"
 auto cost = nm.add_layer<float>("cost", "Traversal cost", "" , 0.0f);
 double v = nm.layer_get<double>("cost", c0);  // → 1.0
+size_t surf_idx;
+NavCelId cid;
+Eigen::Vector3f bary, hit;
+
+bool ok = nm.locate_navcel(Eigen::Vector3f(0.5f, 0.5f, 0.1f),
+                           surf_idx, cid, bary, &hit);
+
+if (ok) {
+  std::cout << "Point belongs to surface " << surf_idx
+            << ", NavCel " << cid
+            << " with barycentric coords " << bary.transpose() << std::endl;
+}
 // Assign values to each triangle
 nm.layer_set<float>("cost", c0, 1.0f);
 nm.layer_set<float>("cost", c1, 5.0f);
